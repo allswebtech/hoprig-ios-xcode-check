@@ -1,0 +1,224 @@
+# Written by Hoprig (template 1): an iPhone build and Simulator test on GitHub's Mac.
+# Started by hoprig ios (build, test, publish) or by hand from the Actions tab. Hoprig never writes over a changed copy.
+name: Hoprig iOS
+on:
+  workflow_dispatch:
+    inputs:
+      job:
+        description: build (unsigned), test (Simulator tests, pictures, a video) or signed (an App Store build)
+        type: choice
+        options: [build, test, signed]
+        default: test
+      runner:
+        description: the runner label, or a JSON list of labels
+        default: xcode-27
+      kind:
+        description: flutter, or xcode for a plain Xcode project
+        type: choice
+        options: [flutter, xcode]
+        default: flutter
+      container:
+        description: a plain Xcode project, its .xcworkspace or .xcodeproj
+        default: ''
+      scheme:
+        description: a plain Xcode project, its scheme
+        default: ''
+      team:
+        description: the Apple team id for a signed build
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: hoprig-ios-${{ github.ref }}-${{ inputs.job }}
+jobs:
+  ios:
+    runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}
+    timeout-minutes: 60
+    env:
+      JOB: ${{ inputs.job }}
+      KIND: ${{ inputs.kind }}
+      CONTAINER: ${{ inputs.container }}
+      SCHEME: ${{ inputs.scheme }}
+      TEAM: ${{ inputs.team }}
+      OUT: ${{ github.workspace }}/hoprig-out
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: inputs.kind == 'flutter'
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+        with:
+          channel: stable
+          cache: true
+      - name: Tests
+        if: inputs.job == 'test'
+        timeout-minutes: 15
+        run: |
+          set +e
+          set -o pipefail
+          mkdir -p "$OUT"
+          if [ "$KIND" = flutter ] && [ ! -d integration_test ]; then
+            if [ -d test ]; then flutter test 2>&1 | tee "$OUT/test.log"; RC=$?; else RC=none; fi
+            echo "TESTS=$RC" >> "$GITHUB_ENV"
+          fi
+      - name: App for the simulator
+        if: inputs.job == 'test'
+        timeout-minutes: 15
+        run: |
+          set -eu
+          if [ "$KIND" = flutter ]; then
+            flutter build ios --simulator --debug
+            APP=build/ios/iphonesimulator/Runner.app
+          else
+            if [ "$(echo "$CONTAINER" | sed 's/.*\.//')" = xcworkspace ]; then FLAG=-workspace; else FLAG=-project; fi
+            xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath build/hoprig CODE_SIGNING_ALLOWED=NO build
+            APP=$(ls -d build/hoprig/Build/Products/*-iphonesimulator/*.app | head -n 1)
+          fi
+          mkdir -p "$RUNNER_TEMP/hoprig-app"
+          ditto "$APP" "$RUNNER_TEMP/hoprig-app/$(basename "$APP")"
+          echo "APP=$RUNNER_TEMP/hoprig-app/$(basename "$APP")" >> "$GITHUB_ENV"
+      - name: Simulator
+        if: inputs.job == 'test'
+        timeout-minutes: 8
+        run: |
+          set -eu
+          UDID=$(xcrun simctl list devices available -j | jq -r '[.devices | to_entries[] | select(.key | test("iOS-[0-9]+-[0-9]+$")) | (.key | capture("iOS-(?<a>[0-9]+)-(?<b>[0-9]+)$") | [(.a | tonumber), (.b | tonumber)]) as $v | .value[] | select(.name | startswith("iPhone")) | {udid, name, v: $v}] | sort_by(.v | map(-.)) | (first // {}).v as $top | map(select(.v == $top)) | (map(select(.name == "iPhone 17")) + .) | first | .udid // empty')
+          if [ -z "$UDID" ]; then echo "No iPhone simulator on this runner."; exit 1; fi
+          NAME=$(xcrun simctl list devices -j | jq -r --arg u "$UDID" '[.devices[][] | select(.udid == $u)] | first | .name')
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          echo "SIM_NAME=$NAME" >> "$GITHUB_ENV"
+      - name: Tests on the simulator
+        if: inputs.job == 'test'
+        timeout-minutes: 20
+        run: |
+          set +e
+          set -o pipefail
+          mkdir -p "$OUT"
+          if [ "$KIND" = flutter ]; then
+            if [ -d integration_test ]; then
+              LOST='The log reader failed unexpectedly'
+              BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" 2>/dev/null)
+              for TRY in 1 2 3; do
+                L="$OUT/test-$TRY.log"
+                flutter test integration_test -d "$UDID" -r expanded > "$L" 2>&1 &
+                PID=$!
+                SILENT=''; T0=''
+                while kill -0 "$PID" 2>/dev/null && ! grep -q "$LOST" "$L"; do
+                  if grep -q 'Xcode build done' "$L" && ! sed '1,/Xcode build done/d' "$L" | grep -v ': loading ' | grep -q -E '^[0-9]+:[0-9]+ \+[0-9]+'; then
+                    [ -n "$T0" ] || T0=$SECONDS
+                    if [ $((SECONDS - T0)) -gt 120 ]; then SILENT=yes; break; fi
+                  fi
+                  sleep 2
+                done
+                if kill -0 "$PID" 2>/dev/null; then pkill -TERM -P "$PID"; kill -TERM "$PID"; sleep 2; pkill -KILL -P "$PID"; kill -KILL "$PID" 2>/dev/null; fi
+                wait "$PID"; RC=$?
+                tee -a "$OUT/test.log" < "$L"
+                if [ "$TRY" = 3 ] || { [ -z "$SILENT" ] && ! grep -q "$LOST" "$L"; }; then break; fi
+                echo "Flutter got no debug connection from the app on the simulator (try $TRY of 3); trying again."
+                xcrun simctl terminate "$UDID" "$BID" > /dev/null 2>&1
+              done
+              echo "TESTS=$RC" >> "$GITHUB_ENV"
+            fi
+          else
+            if [ "$(echo "$CONTAINER" | sed 's/.*\.//')" = xcworkspace ]; then FLAG=-workspace; else FLAG=-project; fi
+            xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -destination "id=$UDID" -derivedDataPath build/hoprig CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$OUT/test.log"; RC=$?
+            echo "TESTS=$RC" >> "$GITHUB_ENV"
+          fi
+      - name: Pictures and a video
+        if: inputs.job == 'test'
+        timeout-minutes: 8
+        run: |
+          set -eu
+          BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")
+          xcrun simctl install "$UDID" "$APP"
+          xcrun simctl io "$UDID" recordVideo --codec=h264 --force "$OUT/video.mp4" &
+          REC=$!
+          sleep 2
+          xcrun simctl launch "$UDID" "$BID"
+          sleep 8
+          xcrun simctl io "$UDID" screenshot "$OUT/screen-1.png"
+          sleep 4
+          xcrun simctl io "$UDID" screenshot "$OUT/screen-2.png"
+          kill -INT "$REC"
+          wait "$REC" || true
+      - name: Stop the simulator
+        if: always() && inputs.job == 'test'
+        timeout-minutes: 3
+        run: |
+          if [ -n "${UDID:-}" ]; then xcrun simctl shutdown "$UDID" || true; fi
+      - name: Unsigned build
+        if: inputs.job == 'build'
+        run: |
+          set -eu
+          mkdir -p "$OUT"
+          if [ "$KIND" = flutter ]; then
+            flutter build ios --release --no-codesign
+            APP=build/ios/iphoneos/Runner.app
+          else
+            if [ "$(echo "$CONTAINER" | sed 's/.*\.//')" = xcworkspace ]; then FLAG=-workspace; else FLAG=-project; fi
+            xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -sdk iphoneos -configuration Release -derivedDataPath build/hoprig CODE_SIGNING_ALLOWED=NO build
+            APP=$(ls -d build/hoprig/Build/Products/Release-iphoneos/*.app | head -n 1)
+          fi
+          ditto -c -k --keepParent "$APP" "$OUT/app-unsigned.zip"
+      - name: Keychain for this run
+        if: inputs.job == 'signed'
+        env:
+          ASC_KEY: ${{ secrets.HOPRIG_ASC_KEY }}
+        run: |
+          set -eu
+          umask 077
+          KEY="$RUNNER_TEMP/hoprig-asc.p8"
+          printf '%s\n' "$ASC_KEY" > "$KEY"
+          KC="$RUNNER_TEMP/hoprig-$GITHUB_RUN_ID.keychain-db"
+          PW=$(openssl rand -hex 24)
+          security create-keychain -p "$PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$PW" "$KC"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | sed 's/"//g')
+          security default-keychain -s "$KC"
+          echo "KEY=$KEY" >> "$GITHUB_ENV"
+          echo "KC=$KC" >> "$GITHUB_ENV"
+      - name: Signed build
+        if: inputs.job == 'signed'
+        env:
+          ASC_KEY_ID: ${{ secrets.HOPRIG_ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.HOPRIG_ASC_ISSUER_ID }}
+        run: |
+          set -eu
+          mkdir -p "$OUT"
+          AUTH="-allowProvisioningUpdates -authenticationKeyPath $KEY -authenticationKeyID $ASC_KEY_ID -authenticationKeyIssuerID $ASC_ISSUER_ID"
+          TEAMSET=""
+          if [ -n "$TEAM" ]; then TEAMSET="DEVELOPMENT_TEAM=$TEAM"; fi
+          if [ "$KIND" = flutter ]; then
+            flutter build ios --release --config-only --no-codesign
+            FLAG=-workspace; CONTAINER=ios/Runner.xcworkspace; SCHEME=Runner
+          else
+            if [ "$(echo "$CONTAINER" | sed 's/.*\.//')" = xcworkspace ]; then FLAG=-workspace; else FLAG=-project; fi
+          fi
+          xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -configuration Release -sdk iphoneos -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/app.xcarchive" CODE_SIGN_STYLE=Automatic $TEAMSET $AUTH archive
+          P="$RUNNER_TEMP/export.plist"
+          /usr/libexec/PlistBuddy -c 'Add :method string app-store-connect' -c 'Add :destination string export' -c 'Add :signingStyle string automatic' "$P"
+          if [ -n "$TEAM" ]; then /usr/libexec/PlistBuddy -c "Add :teamID string $TEAM" "$P"; fi
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$OUT" -exportOptionsPlist "$P" $AUTH
+      - name: Remove the keychain and the key
+        if: always() && inputs.job == 'signed'
+        run: |
+          if [ -n "${KC:-}" ]; then security delete-keychain "$KC" || true; fi
+          rm -f "$RUNNER_TEMP/hoprig-asc.p8"
+      - name: Result
+        if: always()
+        timeout-minutes: 2
+        run: |
+          mkdir -p "$OUT"
+          XC=$(xcodebuild -version | head -n 1)
+          printf '{"job":"%s","kind":"%s","xcode":"%s","simulator":"%s","tests":"%s"}\n' "$JOB" "$KIND" "$XC" "${SIM_NAME:-}" "${TESTS:-}" > "$OUT/result.json"
+          if [ "${TESTS:-0}" != 0 ] && [ "${TESTS:-0}" != none ]; then echo "The tests failed (see test.log)."; exit 1; fi
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hoprig-ios-${{ inputs.job }}
+          path: hoprig-out
+          retention-days: ${{ inputs.job == 'signed' && 1 || 7 }}
+          if-no-files-found: ignore
