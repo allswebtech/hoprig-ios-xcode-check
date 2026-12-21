@@ -114,6 +114,7 @@ jobs:
                 done
                 if kill -0 "$PID" 2>/dev/null; then pkill -TERM -P "$PID"; kill -TERM "$PID"; sleep 2; pkill -KILL -P "$PID"; kill -KILL "$PID" 2>/dev/null; fi
                 wait "$PID"; RC=$?
+                if [ "$RC" = 0 ] && { [ -n "$SILENT" ] || grep -q "$LOST" "$L"; }; then RC=1; fi
                 tee -a "$OUT/test.log" < "$L"
                 if [ "$TRY" = 3 ] || { [ -z "$SILENT" ] && ! grep -q "$LOST" "$L"; }; then break; fi
                 echo "Flutter got no debug connection from the app on the simulator (try $TRY of 3); trying again."
@@ -123,7 +124,7 @@ jobs:
             fi
           else
             if [ "$(echo "$CONTAINER" | sed 's/.*\.//')" = xcworkspace ]; then FLAG=-workspace; else FLAG=-project; fi
-            xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -destination "id=$UDID" -derivedDataPath build/hoprig CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$OUT/test.log"; RC=$?
+            xcodebuild "$FLAG" "$CONTAINER" -scheme "$SCHEME" -destination "id=$UDID" -parallel-testing-enabled NO -derivedDataPath build/hoprig CODE_SIGNING_ALLOWED=NO test 2>&1 | tee "$OUT/test.log"; RC=$?
             echo "TESTS=$RC" >> "$GITHUB_ENV"
           fi
       - name: Pictures and a video
